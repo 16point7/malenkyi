@@ -6,6 +6,23 @@ import (
 	"time"
 )
 
+var (
+	ErrInvalidMachineID = errors.New("machine ID must be in the range [0, 1023]")
+	ErrInvalidEpoch     = errors.New("epoch must not be in the future or more than 2^41-1 milliseconds (~69.7 years) in the past")
+)
+
+const (
+	numTsBits        = 41
+	numMachineIDBits = 10
+	numSeqBits       = 12
+
+	maxTs        = (1 << numTsBits) - 1
+	maxMachineID = (1 << numMachineIDBits) - 1
+	maxSequence  = (1 << numSeqBits) - 1
+
+	maxClockSleep = 10 * time.Millisecond
+)
+
 // ID schema:
 //
 // a                       b                           c             d
@@ -17,11 +34,12 @@ import (
 // d) 12 bits: sequence, [0,4095]
 
 // ID generator.
-// Can be used concurrently without locks.
+// Safe for concurrent use.
 type Generator struct {
 	machineID int64
 	epochMs   int64
-	prevseq   atomic.Int64
+	// Last issued timestamp and sequence stored as (timestamp<<numSeqBits) | sequence.
+	prevseq atomic.Int64
 }
 
 func NewGenerator(epoch time.Time, machineID uint16) (*Generator, error) {
@@ -29,82 +47,65 @@ func NewGenerator(epoch time.Time, machineID uint16) (*Generator, error) {
 		return nil, ErrInvalidMachineID
 	}
 
-	if epoch.After(time.Now()) {
+	now := time.Now()
+
+	if epoch.After(now) || epoch.Before(now.Add(-maxTs*time.Millisecond)) {
 		return nil, ErrInvalidEpoch
 	}
 
 	return &Generator{machineID: int64(machineID), epochMs: epoch.UnixMilli()}, nil
 }
 
-var (
-	ErrInvalidMachineID = errors.New("machine ID must be in the range [0, 1023]")
-	ErrInvalidEpoch     = errors.New("epoch cannot be in the future")
-)
-
-const (
-	tsBits        = 41
-	machineIDBits = 10
-	seqBits       = 12
-
-	maxTs        = (1 << tsBits) - 1
-	maxMachineID = (1 << machineIDBits) - 1
-	maxSequence  = (1 << seqBits) - 1
-)
-
+// NextID returns the next unique ID. It is safe for concurrent use.
+//
+// At most 4096 IDs can be issued per millisecond. If the sequence for the current
+// millisecond is exhausted, NextID blocks, by spinning, until the next millisecond.
+// Reaching this limit requires a sustained rate of ~4.1 million IDs per second or
+// a burst of 4096 IDs within a millisecond, which is unlikely unless generating IDs
+// in a tight loop.
+//
+// If the clock moves backwards, NextID blocks, by sleeping in short intervals, until
+// the clock has caught up with the last issued timestamp. This should be rare on a
+// properly configured server, where the clock is slewed rather than stepped and the
+// generator is initialized after the clock has been synchronized.
+//
+// NextID panics if the time since epoch overflows 41 bits (~69.7 years).
 func (g *Generator) NextID() int64 {
 	for {
-		ts := time.Now().UnixMilli() - g.epochMs
+		prev := g.prevseq.Load()
+		prevMs := prev >> numSeqBits
 
-		if ts > maxTs {
+		now := time.Now().UnixMilli() - g.epochMs
+		if now > maxTs {
 			panic("timestamp overflowed 41 bits")
 		}
 
-		seq, ok := g.nextSequence(ts)
-		if !ok {
+		var next int64
+
+		switch {
+		case now > prevMs:
+			next = now << numSeqBits
+		case now < prevMs:
+			time.Sleep(time.Duration(min(prevMs-now, maxClockSleep.Milliseconds())) * time.Millisecond)
 			continue
+		case prev&maxSequence == maxSequence:
+			continue
+		default:
+			next = prev + 1
 		}
 
-		return (ts << (machineIDBits + seqBits)) | (g.machineID << seqBits) | seq
-	}
-}
-
-func (g *Generator) nextSequence(nowMs int64) (int64, bool) {
-	for {
-		prevseq := g.prevseq.Load()
-
-		prevMs := prevseq >> seqBits
-
-		if nowMs > prevMs {
-			if g.prevseq.CompareAndSwap(prevseq, nowMs<<seqBits) {
-				return 0, true
-			}
-			continue
+		if g.prevseq.CompareAndSwap(prev, next) {
+			return (now << (numMachineIDBits + numSeqBits)) | (g.machineID << numSeqBits) | (next & maxSequence)
 		}
-
-		if nowMs == prevMs {
-			prevSeq := prevseq & maxSequence
-
-			if prevSeq >= maxSequence {
-				return 0, false
-			}
-
-			if g.prevseq.CompareAndSwap(prevseq, (nowMs<<seqBits)|(prevSeq+1)) {
-				return prevSeq + 1, true
-			}
-
-			continue
-		}
-
-		return 0, false
 	}
 }
 
 func (g *Generator) Time(id int64) time.Time {
-	return time.UnixMilli(g.epochMs).Add(time.Millisecond * time.Duration(id>>(machineIDBits+seqBits)))
+	return time.UnixMilli(g.epochMs).Add(time.Millisecond * time.Duration(id>>(numMachineIDBits+numSeqBits)))
 }
 
 func (g *Generator) MachineID(id int64) uint16 {
-	return uint16((id >> seqBits) & maxMachineID)
+	return uint16((id >> numSeqBits) & maxMachineID)
 }
 
 func (g *Generator) Sequence(id int64) uint16 {

@@ -2,6 +2,7 @@ package malenkyi
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -15,6 +16,26 @@ func TestNewGenerator(t *testing.T) {
 
 	if _, err := NewGenerator(time.Now().Add(time.Hour), uint16(0)); !errors.Is(err, ErrInvalidEpoch) {
 		t.Fatalf("using a future epoch should've returned error %v but got %v", ErrInvalidEpoch, err)
+	}
+
+	for _, epoch := range []time.Time{
+		{},
+		time.Now().Add(-maxTs*time.Millisecond - time.Minute),
+		time.UnixMilli(math.MinInt64),
+		time.Unix(math.MinInt64, 0),
+		time.Unix(math.MaxInt64, 0),
+	} {
+		if _, err := NewGenerator(epoch, uint16(0)); !errors.Is(err, ErrInvalidEpoch) {
+			t.Errorf("using out of range epoch %v should've returned error %v but got %v", epoch, ErrInvalidEpoch, err)
+		}
+	}
+
+	g, err := NewGenerator(time.Now().Add(-maxTs*time.Millisecond+time.Minute), uint16(0))
+	if err != nil {
+		t.Fatalf("using an epoch just inside the limit should not return an error but got: %v", err)
+	}
+	if id := g.NextID(); id < 0 {
+		t.Fatalf("ID should not be negative but got %d", id)
 	}
 
 	if _, err := NewGenerator(time.Now().Add(-time.Hour), uint16(1023)); err != nil {
@@ -66,6 +87,59 @@ func TestNextID(t *testing.T) {
 	}
 }
 
+// Moving the last issued timestamp ahead of the clock is equivalent to the clock
+// stepping backwards.
+func TestNextIDClockBehind(t *testing.T) {
+	g, err := NewGenerator(time.Now().Add(-time.Hour), uint16(0))
+	if err != nil {
+		t.Fatalf("failed to create new generator: %v", err)
+	}
+
+	prevMs := time.Now().UnixMilli() - g.epochMs + 100
+	prev := prevMs<<numSeqBits | 7
+	g.prevseq.Store(prev)
+
+	id := g.NextID()
+
+	if nowMs := time.Now().UnixMilli() - g.epochMs; nowMs < prevMs {
+		t.Fatalf("returned before the clock caught up. now %d, want at least %d", nowMs, prevMs)
+	}
+
+	if got := id>>(numMachineIDBits+numSeqBits)<<numSeqBits | int64(g.Sequence(id)); got <= prev {
+		t.Fatalf("ID should be after the previous one. got %d, want greater than %d", got, prev)
+	}
+}
+
+func TestNextIDClockStepsForwardAgain(t *testing.T) {
+	g, err := NewGenerator(time.Now().Add(-time.Hour), uint16(0))
+	if err != nil {
+		t.Fatalf("failed to create new generator: %v", err)
+	}
+
+	nowMs := time.Now().UnixMilli() - g.epochMs
+	g.prevseq.Store((nowMs + time.Hour.Milliseconds()) << numSeqBits)
+
+	done := make(chan struct{})
+	go func() {
+		g.NextID()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("should block while the clock is behind")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	g.prevseq.Store(nowMs << numSeqBits)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("should return soon after the clock catches up")
+	}
+}
+
 func FuzzNextID(f *testing.F) {
 	f.Add(100, time.Now().Add(-time.Hour).UnixMilli(), uint16(144))
 	f.Add(1000, time.Now().Add(-24*365*7*time.Hour).UnixMilli(), uint16(1023))
@@ -79,6 +153,11 @@ func FuzzNextID(f *testing.F) {
 
 		nowMs := time.Now().UnixMilli()
 		if epochMs > nowMs {
+			return
+		}
+
+		// Leave a minute of headroom so the timestamp can't overflow mid-test.
+		if epochMs < nowMs-maxTs+time.Minute.Milliseconds() {
 			return
 		}
 
