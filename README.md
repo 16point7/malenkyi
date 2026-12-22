@@ -29,8 +29,6 @@ IDs are `int64`.
 - Bits 21-12: Machine ID. Range is [0,1023].
 - Bits 11-0: Sequence number. Range is [0,4095].
 
-Time since epoch is advanced using monotonic clock.
-
 Calling `NextID()` will panic if time has overflowed the capacity (41 bits).
 
 Thread safety is guaranteed by a single compare-and-swap operation on an `int64` representing the previous ID. Bits 52-12 hold the time since epoch in milliseconds and bits 11-0 hold the sequence number.

@@ -21,8 +21,6 @@ import (
 type Generator struct {
 	machineID int64
 	epochMs   int64
-	startMs   int64
-	start     time.Time
 	prevseq   atomic.Int64
 }
 
@@ -31,20 +29,11 @@ func NewGenerator(epoch time.Time, machineID uint16) (*Generator, error) {
 		return nil, ErrInvalidMachineID
 	}
 
-	now := time.Now()
-
-	if epoch.After(now) {
+	if epoch.After(time.Now()) {
 		return nil, ErrInvalidEpoch
 	}
 
-	epochMs := epoch.UnixMilli()
-
-	return &Generator{
-		machineID: int64(machineID),
-		epochMs:   epochMs,
-		startMs:   now.UnixMilli() - epochMs,
-		start:     now,
-	}, nil
+	return &Generator{machineID: int64(machineID), epochMs: epoch.UnixMilli()}, nil
 }
 
 var (
@@ -64,7 +53,7 @@ const (
 
 func (g *Generator) NextID() int64 {
 	for {
-		ts := g.startMs + time.Since(g.start).Milliseconds()
+		ts := time.Now().UnixMilli() - g.epochMs
 
 		if ts > maxTs {
 			panic("timestamp overflowed 41 bits")
